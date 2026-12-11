@@ -6,7 +6,7 @@
 //   1. Constants: ranges, sqrt(0.5), clamp fraction == proto; type ordinals.
 //   2. Per fixture: internal Q (1e-15 rel), clamped f0 (exact), matched
 //      coefficients from the REQUESTED f0 (proves the clamp lives inside
-//      computeBiquad) to 1e-12 rel (Notch: 1e-6, see kNotchCoeffTol), magnitudes
+//      computeBiquad) to 1e-9 rel (Notch: 1e-6, see kNotchCoeffTol), magnitudes
 //      (kernel coefficients AND the UI prepareBandEval path) to 1e-8 dB above
 //      -60 dB and 1e-9 in linear |H| below; LP/HP last-section Q to 1e-12 rel and
 //      cascade magnitudes (UI evaluator) to 1e-9 dB.
@@ -57,8 +57,13 @@ double relErr(double got, double ref) {
 }
 
 // Gates (measured, stated):
-//  * coefficients 1e-12 relative (measured worst 2e-14 for the gain types:
-//    numpy vs libm transcendental rounding).
+//  * coefficients 1e-9 relative. Linux glibc vs numpy measures 2e-14, but
+//    macOS libm measured 2.87e-10 on the extreme corner (bell, 10 Hz,
+//    Q_ui 0.025, -30 dB, 96 kHz): there the phi-map arithmetic amplifies
+//    1-ulp transcendental differences ~1e6x. Same formula, different libm;
+//    the magnitude gate below (the audible quantity) still holds at ~2.5e-9 dB
+//    on both platforms. 1e-9 still catches any formula/porting error, which
+//    shows up at >=1e-6.
 //  * Notch 1e-6 relative: the matched notch ZERO is phi1/phi2 at y=0, where
 //    nu + kappa cancels to pure roundoff and sqrt() lifts it to ~1e-8
 //    (MatchedCoeffs.h phi1 comment; pre-existing kernel property, independent
@@ -68,7 +73,7 @@ double relErr(double got, double ref) {
 //    1 + a1 z^-1 + a2 z^-2 there cancels ~5 digits (measured 1.8e-9 dB with
 //    bit-identical coefficients). Below -60 dB compare linear |H| to 1e-9
 //    (a notch centre is a numerical zero; its dB value is meaningless).
-constexpr double kCoeffTol = 1e-12;
+constexpr double kCoeffTol = 1e-9;
 constexpr double kNotchCoeffTol = 1e-6;
 constexpr double kMagTolDb = 1e-8;
 constexpr double kDeepLinTol = 1e-9;
@@ -172,7 +177,7 @@ void testFixtures() {
     check("fixture", "f_eff = min(f, 0.49 fs) exact", fEffOk && nClamped >= 5,
           fmt("%g fixtures clamped", nClamped));
     check("fixture", "matched coeffs from REQUESTED f0 (clamp inside)", worstC < kCoeffTol,
-          fmt("worst rel %.3e (gate 1e-12)", worstC));
+          fmt("worst rel %.3e (gate 1e-9)", worstC));
     check("fixture", "notch coeffs (zero-at-y=0 sqrt conditioning)", worstNotchC < kNotchCoeffTol,
           fmt("worst rel %.3e (gate 1e-6)", worstNotchC));
     check("fixture", "matched magnitudes (kernel coeffs)", worstMag < kMagTolDb,
