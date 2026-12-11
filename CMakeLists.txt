@@ -88,6 +88,7 @@ fixxy_add_plugin(
         src/dsp/MultibandEq.h
         src/dsp/BandResponse.h
         src/dsp/MatchedCoeffs.h
+        src/dsp/ProQUnits.h
 )
 
 fixxy_add_plugin(
@@ -141,6 +142,17 @@ add_executable(MatchedKernelTest test/matched_kernel_test.cpp)
 target_include_directories(MatchedKernelTest PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/test)
 target_compile_features(MatchedKernelTest PRIVATE cxx_std_20)
 set_source_files_properties(test/matched_kernel_test.cpp PROPERTIES
+    COMPILE_OPTIONS "-Wall;-Wextra;-Wconversion;-Wshadow")
+
+# Offline unit test: FabFilter Pro-Q units (dsp/ProQUnits.h) — Q_ui -> internal
+# Q map, the f0 Nyquist clamp inside the shared recipes (kernel + UI evaluator),
+# LP/HP sqrt(0.5) cascade reference, and legacy-session Q migration — vs.
+# proto-generated fixtures (test/proq_units_fixtures.h from
+# proto/dump_proq_units_fixtures.py). Plain C++, no JUCE.
+add_executable(ProqUnitsTest test/proq_units_test.cpp)
+target_include_directories(ProqUnitsTest PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/test)
+target_compile_features(ProqUnitsTest PRIVATE cxx_std_20)
+set_source_files_properties(test/proq_units_test.cpp PROPERTIES
     COMPILE_OPTIONS "-Wall;-Wextra;-Wconversion;-Wshadow")
 
 # Offline unit test: CompressorNode vs. proto/compressor.py asserts (static curve,

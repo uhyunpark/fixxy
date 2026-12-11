@@ -5,6 +5,8 @@
 #include <complex>
 #include <cstddef>
 
+#include "dsp/ProQUnits.h"
+
 /**
     Shared coefficient recipe + analytic frequency-response evaluator for
     SvfBandNode-class filters. JUCE-free, header-only.
@@ -59,11 +61,17 @@ struct SectionRecipe {
     place that recipe is defined — SvfBandNode::computeSection derives its
     digital (a1, a2, a3) from this, and BandResponse's magnitudeDb() evaluates
     the analog prototype directly from this. Ground truth: proto/multiband_eq.py
-    svf_coeffs(). */
+    svf_coeffs().
+
+    f0 is clamped to min(f0, 0.49*fs) HERE (proqunits::clampF0, proto/proq_units.py
+    test 3): at f0 >= fs/2 tan() diverges / goes negative and the TPT-SVF poles
+    leave the unit circle. Clamping inside the shared recipe means the kernel and
+    every UI evaluator see the same f_eff. q is the INTERNAL (RBJ/Butterworth) Q —
+    callers holding a Pro-Q display value convert with proqunits::qInternal(). */
 inline SectionRecipe computeSectionRecipe(Type type, double f0, double gainDb, double q,
                                            double fs) {
     const double A = std::pow(10.0, gainDb / 40.0);
-    const double tanf = std::tan(kPi * f0 / fs);
+    const double tanf = std::tan(kPi * proqunits::clampF0(f0, fs) / fs);
     SectionRecipe r;
 
     switch (type) {
@@ -101,7 +109,13 @@ constexpr int kMaxSections = 8;  // slope 96 dB/oct -> N=16 -> floor(N/2) = 8.
     SIN form of the pole angle (cos form is wrong for odd N, verified vs
     scipy — see proto). The Q knob scales only the LAST section; N=1 has no
     2nd-order sections and ignores Q by construction. Single source of truth
-    for both SvfBandNode::updateCoeffs and BandResponse's cascade evaluator. */
+    for both SvfBandNode::updateCoeffs and BandResponse's cascade evaluator.
+
+    q is INTERNAL Q. The last section's Butterworth reference is sqrt(0.5)
+    exactly (was the literal 0.7071 before the Pro-Q-units change), so
+    Q_ui = 1 -> q = sqrt(0.5) -> kLast == kButter: an exact Butterworth cascade
+    (proto/proq_units.py test 2). Legacy sessions are migrated with
+    Q_ui = Q_old/0.7071 for LP/HP so they still null (ProQUnits.h). */
 struct CascadePlan {
     int numSections = 0;
     std::array<double, kMaxSections> sectionQ{};
@@ -120,7 +134,7 @@ inline CascadePlan planLowHighPassCascade(double slope, double q) {
         const double kButter = 2.0 * std::sin((2.0 * i - 1.0) * kPi / (2.0 * N));
         double qSec = 1.0 / kButter;
         if (i == nPairs) {
-            const double kLast = kButter * (0.7071 / q);
+            const double kLast = kButter * (proqunits::kSqrtHalf / q);
             qSec = 1.0 / kLast;
         }
         plan.sectionQ[static_cast<std::size_t>(i - 1)] = qSec;
@@ -149,6 +163,13 @@ inline std::complex<double> evalSection(const SectionRecipe& r, double fs, doubl
     return evalSection(r, std::tan(kPi * f / fs));
 }
 
+/** Unwarped cutoff tangent of the odd-order 1st-order section,
+    tan(pi*f_eff/fs) with f_eff = proqunits::clampF0(f0, fs). Shared by the
+    kernel (SvfBandNode) and the UI evaluator so both clamp identically. */
+inline double onePoleTan(double f0, double fs) {
+    return std::tan(kPi * proqunits::clampF0(f0, fs) / fs);
+}
+
 /** Complex response of the odd-order 1st-order TPT section, given the section's
     UNWARPED cutoff tangent g0 = tan(pi*f0/fs) and the PRECOMPUTED bin tangent
     tanPiFOverFs = tan(pi*f/fs). W = tan(pi*f/fs) / g0. */
@@ -162,9 +183,10 @@ inline std::complex<double> evalOnePole(double g0, double tanPiFOverFs, bool hig
 /** Complex response of the odd-order 1st-order TPT section (low/high-pass
     cascades only). g0 = tan(pi*f0/fs) is the UNWARPED cutoff tan (the 1-pole
     section carries no shelf/tilt warp). Delegates to the precomputed-tangent
-    overload (bit-identical). */
+    overload (bit-identical). f0 is Nyquist-clamped via onePoleTan(), the same
+    helper SvfBandNode's 1st-order section uses. */
 inline std::complex<double> evalOnePole(double f0, double fs, double f, bool highpass) {
-    return evalOnePole(std::tan(kPi * f0 / fs), std::tan(kPi * f / fs), highpass);
+    return evalOnePole(onePoleTan(f0, fs), std::tan(kPi * f / fs), highpass);
 }
 
 /** Full band response at a display frequency f, in dB. Mirrors

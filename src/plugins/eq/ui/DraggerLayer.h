@@ -12,6 +12,7 @@
 #include "CoordMap.h"
 #include "CurveView.h"
 #include "dsp/MatchedCoeffs.h"
+#include "dsp/ProQUnits.h"
 
 /**
     Stage 3: the interactive layer. Topmost component in the curve stack,
@@ -32,6 +33,12 @@
     the editor is open. It applies a normalized-delta guard (0.001) on the
     three continuous params (Freq/Gain/Q) so that reading back the exact
     value we just wrote during a drag doesn't spam extra repaints.
+
+    Q is in Pro-Q units (dsp/ProQUnits.h, 0.025..40). Every Q gesture (vertical
+    drag on gain-less types, mouse wheel, up/down keys) is MULTIPLICATIVE, so
+    it moves evenly along the parameter's log knob over the whole 1600:1
+    range. The handle's curve evaluation converts Q to internal units exactly
+    like CurveView / the processor.
 */
 class DraggerLayer : public juce::Component,
                       private juce::Timer,
@@ -253,7 +260,7 @@ public:
             const float factor = coarse ? 1.05946f : 1.0116f;  // ~1 semitone / ~0.2 semitone
             const float dir = key.isKeyCode(juce::KeyPress::rightKey) ? factor : 1.0f / factor;
             setFloatGestured(bandID(selectedBand, "Freq"),
-                              juce::jlimit(20.0f, 20000.0f, s.freqHz * dir));
+                              juce::jlimit(kMinFreq, kMaxFreq, s.freqHz * dir));
             return true;
         }
 
@@ -262,7 +269,7 @@ public:
             if (isGainType(s.type)) {
                 const float step = coarse ? 1.0f : 0.1f;
                 setFloatGestured(bandID(selectedBand, "Gain"),
-                                  juce::jlimit(-24.0f, 24.0f, s.gainDb + (up ? step : -step)));
+                                  juce::jlimit(kMinGain, kMaxGain, s.gainDb + (up ? step : -step)));
             } else {
                 const float factor = coarse ? 1.1f : 1.02f;
                 setFloatGestured(bandID(selectedBand, "Q"),
@@ -280,8 +287,12 @@ private:
     static constexpr int kLowpass = 6;   // svfcoeffs::Type::Lowpass
     static constexpr int kHighpass = 7;  // svfcoeffs::Type::Highpass
     static constexpr int kNumSlopes = 9;
-    static constexpr float kMinQ = 0.1f;
-    static constexpr float kMaxQ = 18.0f;
+    static constexpr float kMinQ = static_cast<float>(proqunits::kQUiMin);
+    static constexpr float kMaxQ = static_cast<float>(proqunits::kQUiMax);
+    static constexpr float kMinFreq = static_cast<float>(proqunits::kFreqMinHz);
+    static constexpr float kMaxFreq = static_cast<float>(proqunits::kFreqMaxHz);
+    static constexpr float kMinGain = static_cast<float>(proqunits::kGainMinDb);
+    static constexpr float kMaxGain = static_cast<float>(proqunits::kGainMaxDb);
     static constexpr float kHitRadius = 10.0f;
     static constexpr float kQPixelsPerOctave = 100.0f;
     static constexpr double kFallbackFs = 48000.0;
@@ -298,7 +309,7 @@ private:
         int type = 0;
         int slopeIdx = 0;
         float freqHz = 1000.0f;
-        float qVal = 0.7071f;
+        float qVal = static_cast<float>(proqunits::kQUiDefault);  // Pro-Q units
         float gainDb = 0.0f;
     };
 
@@ -307,7 +318,7 @@ private:
         bool gestureStarted = false;
         bool isGain = false;
         float startMouseY = 0.0f;
-        float startQ = 0.7071f;
+        float startQ = static_cast<float>(proqunits::kQUiDefault);
     };
 
     static juce::String bandID(int i, const char* suffix) {
@@ -364,9 +375,13 @@ private:
             yDb = s.gainDb;
         } else {
             const double slope = kSlopeValues[static_cast<std::size_t>(s.slopeIdx)];
-            yDb = static_cast<float>(matched::bandMagnitudeDb(static_cast<svfcoeffs::Type>(s.type),
-                                                                s.freqHz, s.qVal, s.gainDb, slope, fs,
-                                                                s.freqHz));
+            // Handle sits on the curve at f0; above the Nyquist clamp the curve
+            // is held (CurveView::evalFreq), so evaluate at the same held point.
+            const double f0 = static_cast<double>(s.freqHz);
+            yDb = static_cast<float>(matched::bandMagnitudeDb(
+                static_cast<svfcoeffs::Type>(s.type), f0,
+                proqunits::qInternal(static_cast<double>(s.qVal)), static_cast<double>(s.gainDb),
+                slope, fs, proqunits::clampF0(f0, fs)));
         }
         return {x, map.dbToY(yDb)};
     }

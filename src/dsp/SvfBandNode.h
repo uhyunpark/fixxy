@@ -78,7 +78,10 @@ public:
     using Type = svfcoeffs::Type;
 
     /** Parameters as data. gainDb applies to bell/shelf/tilt only; slope (dB/oct)
-        applies to low/high-pass only. The dyn* fields drive the level-dependent
+        applies to low/high-pass only. q is the INTERNAL (RBJ/Butterworth) Q:
+        the plugin converts its Pro-Q-unit knob with proqunits::qInternal()
+        (Q_ui * sqrt(0.5)) before filling this. f0 may be anything > 0; every
+        coefficient design clamps it to 0.49*fs (proqunits::clampF0). The dyn* fields drive the level-dependent
         band gain (proto/dynamic_eq.py) and matter only for the gain-bearing
         matched types when dynEnabled. */
     struct BandParams {
@@ -257,8 +260,6 @@ public:
     }
 
 private:
-    static constexpr double kPi = 3.14159265358979323846;
-
     struct SectionCoeffs {
         double a1 = 0.0, a2 = 0.0, a3 = 0.0;
         double m0 = 0.0, m1 = 0.0, m2 = 0.0;
@@ -432,7 +433,8 @@ private:
 
             if (plan.hasOnePole) {
                 hasOnePole = true;
-                const double g = std::tan(kPi * params.f0 / fs);
+                // Same Nyquist-clamped tangent the UI evaluator uses.
+                const double g = svfcoeffs::onePoleTan(params.f0, fs);
                 onePoleG = g / (1.0 + g);
                 onePoleHighpass = (params.type == Type::Highpass);
             } else {

@@ -4,6 +4,8 @@
 
 #include <juce_graphics/juce_graphics.h>
 
+#include "dsp/ProQUnits.h"
+
 /**
     Shared freq<->x (log) and dB<->y (linear) mapping for every layer of the
     curve display (background grid, per-band paths, sum path). One struct so
@@ -11,8 +13,10 @@
     where a frequency or a dB value lands.
 */
 struct CoordMap {
-    static constexpr float kMinFreq = 20.0f;
-    static constexpr float kMaxFreq = 20000.0f;
+    // Display spans the full band-frequency parameter range (Pro-Q: 10 Hz..30 kHz)
+    // so every reachable band position has a handle on screen.
+    static constexpr float kMinFreq = static_cast<float>(proqunits::kFreqMinHz);
+    static constexpr float kMaxFreq = static_cast<float>(proqunits::kFreqMaxHz);
     static constexpr float kMinDb = -30.0f;
     static constexpr float kMaxDb = 30.0f;
 

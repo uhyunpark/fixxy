@@ -45,10 +45,10 @@ Standalone apps and format-specific artifacts are under `build/{EQ,Comp,Spectral
 
 ## Tests
 
-After a full build, run the 18 console suites directly. They are not currently registered with CTest.
+After a full build, run the 19 console suites directly. They are not currently registered with CTest.
 
 ```sh
-for suite in BandResponseTest MatchedKernelTest CompressorNodeTest DynamicEqTest \
+for suite in BandResponseTest MatchedKernelTest ProqUnitsTest CompressorNodeTest DynamicEqTest \
   ParamSchemaTest CompUiMapTest SpectralNodeTest SpectralCapNodeTest \
   SpectralCapScalarTest SpectralUiMapTest SpectralProcessorTest SpectralWorkflowTest \
   SpectralFirTest SpectralFirScalarTest SpectralControlTest \

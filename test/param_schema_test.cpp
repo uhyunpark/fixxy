@@ -22,6 +22,7 @@
 #include "dsp/CompressorNode.h"
 #include "dsp/CompressorSchema.h"
 #include "dsp/EqSchema.h"
+#include "dsp/ProQUnits.h"
 #include "dsp/SpectralNode.h"
 #include "dsp/SpectralSchema.h"
 #include "dsp/SvfBandNode.h"
@@ -170,9 +171,12 @@ void verifyEqSchema() {
     const auto* freq = find(band, "band<N>Freq");
     const std::array<double, 16> expectedFreqs{30, 50, 80, 120, 180, 260, 400, 600,
                                                 900, 1400, 2000, 3000, 4500, 7000, 10000, 15000};
-    check("eq", "band.Freq range == [20, 20000] Hz",
-          freq && nearlyEqual(freq->min, 20.0) && nearlyEqual(freq->max, 20000.0),
+    check("eq", "band.Freq range == [10, 30000] Hz (Pro-Q range)",
+          freq && nearlyEqual(freq->min, 10.0) && nearlyEqual(freq->max, 30000.0),
           "vs APVTS layout");
+    check("eq", "band.Freq log skew centred at 1 kHz",
+          freq && freq->scale == paramschema::Scale::Log && nearlyEqual(freq->skewValue, 1000.0),
+          "vs setSkewForCentre(1000)");
     check("eq", "band.Freq defaultsByIndex has 16 entries",
           freq && freq->defaultsByIndex.size() == 16, "");
     if (freq != nullptr && freq->defaultsByIndex.size() == 16) {
@@ -185,13 +189,18 @@ void verifyEqSchema() {
     }
 
     const auto* q = find(band, "band<N>Q");
-    check("eq", "band.Q range/default", q && nearlyEqual(q->min, 0.1) && nearlyEqual(q->max, 18.0) &&
-                                             nearlyEqual(q->defaultVal, 0.7071),
+    check("eq", "band.Q range/default (Pro-Q units 0.025..40, default 1)",
+          q && nearlyEqual(q->min, 0.025) && nearlyEqual(q->max, 40.0) &&
+              nearlyEqual(q->defaultVal, 1.0),
           "vs APVTS layout");
+    check("eq", "band.Q exact log map, centre 1.0",
+          q && q->scale == paramschema::Scale::Log && nearlyEqual(q->skewValue, 1.0) &&
+              nearlyEqual(proqunits::qUiFromNormalised(0.5), 1.0, 1e-12),
+          "vs makeQUiRange() in PluginProcessor.cpp");
 
     const auto* gainBand = find(band, "band<N>Gain");
     check("eq", "band.Gain range/default",
-          gainBand && nearlyEqual(gainBand->min, -24.0) && nearlyEqual(gainBand->max, 24.0) &&
+          gainBand && nearlyEqual(gainBand->min, -30.0) && nearlyEqual(gainBand->max, 30.0) &&
               nearlyEqual(gainBand->defaultVal, 0.0),
           "vs APVTS layout");
 
@@ -203,11 +212,13 @@ void verifyEqSchema() {
           "vs kDefaultSlopeIndex");
 
     // Cross-check against SvfBandNode::BandParams defaults for the fields
-    // that are meant to agree (type ordinal 0 = Bell, Q default).
+    // that are meant to agree (type ordinal 0 = Bell, Q default). The node
+    // speaks INTERNAL Q (0.7071), the schema Pro-Q units (1.0): they agree
+    // through proqunits::qInternal to the node literal's 4-digit precision.
     const SvfBandNode::BandParams nodeDefaults{};
     check("eq", "node type default is Bell", nodeDefaults.type == SvfBandNode::Type::Bell, "");
-    check("eq", "node q default matches schema",
-          nearlyEqual(nodeDefaults.q, q->defaultVal), "");
+    check("eq", "node q default matches schema (via qInternal)",
+          q && nearlyEqual(nodeDefaults.q, proqunits::qInternal(q->defaultVal), 1e-4), "");
 
     // --- Dynamic-EQ params (transcribed from PluginProcessor.cpp) ---
     const auto* dynOn = find(band, "band<N>DynOn");
