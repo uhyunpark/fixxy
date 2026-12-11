@@ -114,12 +114,16 @@ inline bool isMatchedType(svfcoeffs::Type t) {
 
 /** Ivantsov Table 3.1 second-order design -> digital (b0,b1,b2,a1,a2). Ported
     verbatim from proto/matched_kernel.py ivantsov_2nd + ivantsov_tilt. gainDb is
-    used by bell/shelf/tilt only (ignored for notch/bandpass). */
+    used by bell/shelf/tilt only (ignored for notch/bandpass). Q is the INTERNAL
+    (RBJ) Q — Pro-Q display values go through proqunits::qInternal() first.
+    f0 is clamped to min(f0, 0.49*fs) here (proqunits::clampF0, proto/
+    proq_units.py test 3), so the audio kernel, the dynamic detector bandpass
+    and the UI curve all design at the same f_eff. */
 inline Biquad computeBiquad(svfcoeffs::Type type, double fs, double f0, double Q,
                             double gainDb, double sigma = kSigma) {
     using T = svfcoeffs::Type;
 
-    const double omega = fs / f0;              // Ivantsov convention: larger = LOWER f0
+    const double omega = fs / proqunits::clampF0(f0, fs);  // Ivantsov: larger = LOWER f0
     const double zeta = 1.0 / (2.0 * Q);
     const double G = std::pow(10.0, gainDb / 20.0);  // linear gain (== A^2)
     const double oc = correctedOmega(omega, sigma);

@@ -10,6 +10,7 @@
 #include "CoordMap.h"
 #include "dsp/MatchedCoeffs.h"
 #include "dsp/MultibandEq.h"
+#include "dsp/ProQUnits.h"
 #include "dsp/SvfBandNode.h"
 
 /**
@@ -30,6 +31,13 @@
     approximation: MultibandEq runs its bands in series, so the cascade's true
     magnitude response is the PRODUCT of each band's linear magnitude, i.e.
     the SUM of each band's dB magnitude.
+
+    Q: the APVTS stores Pro-Q units; every evaluator here converts with
+    proqunits::qInternal() — the same map PluginProcessor::readBandParams()
+    applies — and f0 is Nyquist-clamped inside the shared recipes, so the
+    drawn curve is the filter that runs. Display points above the clamp
+    (0.49*fs; the display reaches 30 kHz) hold the value at the clamp instead
+    of evaluating the (aliased / meaningless) response past Nyquist.
 */
 class CurveView : public juce::Component,
                    private juce::Timer,
@@ -206,13 +214,21 @@ private:
         return any ? (num - 1) : -1;
     }
 
+    // Frequency at which display point p is EVALUATED: the point itself, held
+    // at the Nyquist clamp above it (see class comment).
+    double evalFreq(int p) const {
+        return proqunits::clampF0(static_cast<double>(freqPoints[static_cast<std::size_t>(p)]),
+                                  displayFs);
+    }
+
     void recomputeBand(int i) {
         const auto idx = static_cast<std::size_t>(i);
         const bool enabled = apvts.getRawParameterValue(bandID(i, "Enabled"))->load() > 0.5f;
         const auto type =
             static_cast<SvfBandNode::Type>(static_cast<int>(apvts.getRawParameterValue(bandID(i, "Type"))->load()));
         const double f0 = static_cast<double>(apvts.getRawParameterValue(bandID(i, "Freq"))->load());
-        const double q = static_cast<double>(apvts.getRawParameterValue(bandID(i, "Q"))->load());
+        const double q = proqunits::qInternal(
+            static_cast<double>(apvts.getRawParameterValue(bandID(i, "Q"))->load()));
         const double gainDb = static_cast<double>(apvts.getRawParameterValue(bandID(i, "Gain"))->load());
         const int slopeIdx = static_cast<int>(apvts.getRawParameterValue(bandID(i, "Slope"))->load());
         const double slope = kSlopeValues[static_cast<std::size_t>(
@@ -224,7 +240,7 @@ private:
         const matched::BandEval eval = matched::prepareBandEval(type, f0, q, gainDb, slope, displayFs);
         for (int p = 0; p < kNumPoints; ++p) {
             dbCache[idx][static_cast<std::size_t>(p)] = static_cast<float>(
-                eval.magnitudeDb(freqPoints[static_cast<std::size_t>(p)]));
+                eval.magnitudeDb(evalFreq(p)));
         }
         buildPathForBand(i);
 
@@ -246,7 +262,7 @@ private:
                 matched::prepareBandEval(type, f0, q, gainDb + range, slope, displayFs);
             for (int p = 0; p < kNumPoints; ++p)
                 dbCacheHi[idx][static_cast<std::size_t>(p)] = static_cast<float>(
-                    evalHi.magnitudeDb(freqPoints[static_cast<std::size_t>(p)]));
+                    evalHi.magnitudeDb(evalFreq(p)));
             buildExcursionPath(i);
             recomputeLiveCurve(i);  // seed the live path from the current offset
         }
@@ -292,7 +308,8 @@ private:
         const auto idx = static_cast<std::size_t>(i);
         const double offset = static_cast<double>(bandOffsets[idx].load(std::memory_order_relaxed));
         const double f0 = static_cast<double>(apvts.getRawParameterValue(bandID(i, "Freq"))->load());
-        const double q = static_cast<double>(apvts.getRawParameterValue(bandID(i, "Q"))->load());
+        const double q = proqunits::qInternal(
+            static_cast<double>(apvts.getRawParameterValue(bandID(i, "Q"))->load()));
         const auto type = static_cast<SvfBandNode::Type>(
             static_cast<int>(apvts.getRawParameterValue(bandID(i, "Type"))->load()));
         juce::Path& path = livePath[idx];
@@ -300,7 +317,7 @@ private:
         const matched::BandEval eval =
             matched::prepareBandEval(type, f0, q, staticGainCache[idx] + offset, 12.0, displayFs);
         for (int p = 0; p < kNumPoints; ++p) {
-            const double db = eval.magnitudeDb(freqPoints[static_cast<std::size_t>(p)]);
+            const double db = eval.magnitudeDb(evalFreq(p));
             const float x = map.freqToX(freqPoints[static_cast<std::size_t>(p)]);
             const float y = map.dbToY(static_cast<float>(db));
             if (p == 0) path.startNewSubPath(x, y);

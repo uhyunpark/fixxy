@@ -1,0 +1,54 @@
+{
+  "_comment": "Logical key -> candidate display names. NOTHING here is trusted: proq4_measure_plan.py resolves every alias against the live --dump-params table and aborts with the closest real names if a required key is not found. Edit aliases here after reading the dump; do not edit the planner.",
+  "band_templates": ["Band {n} {key}", "Band{n} {key}", "Band {n}: {key}", "B{n} {key}"],
+  "band_keys": {
+    "used":  ["Used", "Enabled", "Enable", "On", "Active"],
+    "freq":  ["Frequency", "Freq"],
+    "gain":  ["Gain"],
+    "q":     ["Q"],
+    "shape": ["Shape", "Type"],
+    "slope": ["Slope"]
+  },
+  "global_keys": {
+    "mode":       ["Processing Mode", "Mode", "Phase Mode"],
+    "resolution": ["Processing Resolution", "Linear Phase Resolution", "Resolution", "Linear Phase Quality"],
+    "gain_q":     ["Gain-Q", "Gain Q", "GainQ", "Gain-Q Interaction", "Gain Q Interaction"],
+    "character":  ["Character", "Character Mode"],
+    "auto_gain":  ["Auto Gain", "AutoGain"],
+    "gain_scale": ["Gain Scale", "GainScale"],
+    "output":     ["Output Level", "Output Gain", "Output"]
+  },
+  "required": ["used", "freq", "gain", "q", "shape", "slope"],
+  "shape_values": {
+    "bell":       ["Bell"],
+    "low_shelf":  ["Low Shelf"],
+    "high_shelf": ["High Shelf"],
+    "low_cut":    ["Low Cut", "Highpass", "High Pass"],
+    "high_cut":   ["High Cut", "Lowpass", "Low Pass"],
+    "notch":      ["Notch"],
+    "band_pass":  ["Band Pass", "Bandpass"],
+    "tilt":       ["Tilt Shelf", "Tilt"],
+    "flat_tilt":  ["Flat Tilt"],
+    "all_pass":   ["All Pass", "Allpass"]
+  },
+  "mode_values": {
+    "zero":    ["Zero Latency", "Zero"],
+    "natural": ["Natural Phase", "Natural"],
+    "linear":  ["Linear Phase", "Linear"]
+  },
+  "resolution_values": {
+    "low":       ["Low"],
+    "medium":    ["Medium", "Med"],
+    "high":      ["High"],
+    "very_high": ["Very High", "VeryHigh"],
+    "max":       ["Max", "Maximum"]
+  },
+  "bool_values": { "on": ["On", "Yes", "Enabled", "Used", "True"], "off": ["Off", "No", "Disabled", "Unused", "False"] },
+  "fixed_globals": {
+    "_comment": "Applied to every job when the key resolves: Character=Clean, Auto Gain off, Gain Scale 100%, output 0 dB (research sec. 9 setup).",
+    "character": {"text": ["Clean"]},
+    "auto_gain": {"bool": "off"},
+    "gain_scale": {"real": 100.0, "unit": "%"},
+    "output": {"real": 0.0, "unit": "dB"}
+  }
+}

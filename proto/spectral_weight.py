@@ -44,9 +44,10 @@ reduction for the same exceed); cutting it makes the knee harder to cross
 
 Ground truth for (1): src/dsp/BandResponse.h computeSectionRecipe() /
 evalSection() / evalOnePole() / magnitudeDb() -- ported verbatim below
-(band_response_db mirrors magnitudeDb exactly, including the literal 0.7071
-magic constant in the LP/HP cascade's last-section Q scaling: this is a
-faithful port of the shipped recipe, not a "more precise" replacement).
+(band_response_db mirrors magnitudeDb exactly, including the LP/HP cascade's
+last-section Butterworth reference -- sqrt(0.5) since the Pro-Q-units change,
+proto/proq_units.py test 2; it was the literal 0.7071 before -- a faithful
+port of the shipped recipe).
 SPEC GAP: the frozen weight-band dict has no `slope` field (unlike a real EQ
 band), so Lowpass/Highpass weight bands default to slope=12 dB/oct here (one
 2nd-order SVF section, using `q` directly as that section's Q -- the simplest
@@ -164,9 +165,9 @@ def eval_one_pole(f0, fs, freqs, highpass):
 
 def plan_lowhigh_cascade(slope, q):
     """Exact port of svfcoeffs::planLowHighPassCascade (SIN-form pole angle,
-    literal 0.7071 magic constant preserved -- not "corrected" to sqrt(2)/2,
-    to match the shipped C++ bit-for-bit). Returns (list of section Qs,
-    has_one_pole)."""
+    last-section Butterworth reference sqrt(0.5), matching the shipped C++
+    bit-for-bit; was the literal 0.7071 before the Pro-Q-units change, see
+    proto/proq_units.py). Returns (list of section Qs, has_one_pole)."""
     N = int(round(slope / 6.0))
     if N < 1:
         N = 1
@@ -178,7 +179,7 @@ def plan_lowhigh_cascade(slope, q):
         k_butter = 2.0 * np.sin((2.0 * i - 1.0) * PI / (2.0 * N))
         q_sec = 1.0 / k_butter
         if i == n_pairs:
-            k_last = k_butter * (0.7071 / q)
+            k_last = k_butter * (np.sqrt(0.5) / q)
             q_sec = 1.0 / k_last
         qs.append(q_sec)
     has_one_pole = (N % 2 == 1)

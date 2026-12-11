@@ -7,6 +7,7 @@
 
 #include "dsp/MultibandEq.h"
 #include "dsp/ParamSchema.h"
+#include "dsp/ProQUnits.h"
 
 /**
     Machine-readable parameter schema for the 16-band parametric EQ, mirroring
@@ -95,15 +96,16 @@ inline std::vector<paramschema::ParamDescriptor> bandSchema() {
     s.push_back(ParamDescriptor{
         .id = "band<N>Freq",
         .type = ParamType::Float,
-        .min = 20.0,
-        .max = 20000.0,
+        .min = proqunits::kFreqMinHz,
+        .max = proqunits::kFreqMaxHz,
         .unit = "Hz",
         .defaultVal = 1000.0,  // representative only; see defaultsByIndex
         .scale = Scale::Log,
-        .skewValue = 1000.0,  // JUCE setSkewForCentre(1000.0)
+        .skewValue = proqunits::kFreqSkewCentreHz,  // JUCE setSkewForCentre(1000.0)
         .note = "default varies per band (Pro-Q-style log spread) — see "
                 "defaultsByIndex for the real per-band defaults, band 1..16 "
-                "in order.",
+                "in order. Values above 0.49 x sample rate run (and are drawn) "
+                "at 0.49 x sample rate.",
         .defaultsByIndex = std::vector<double>(defaultBandFreqsHz().begin(),
                                                 defaultBandFreqsHz().end()),
     });
@@ -111,21 +113,24 @@ inline std::vector<paramschema::ParamDescriptor> bandSchema() {
     s.push_back(ParamDescriptor{
         .id = "band<N>Q",
         .type = ParamType::Float,
-        .min = 0.1,
-        .max = 18.0,
-        .defaultVal = 0.7071,
-        .scale = Scale::Skewed,
-        .skewValue = 0.5,  // JUCE raw skew factor (not setSkewForCentre)
-        .note = "on Lowpass/Highpass types, Q shapes ONLY the corner "
-                "resonance of the LAST section in the slope cascade — it "
-                "does not change slope order or the earlier sections.",
+        .min = proqunits::kQUiMin,
+        .max = proqunits::kQUiMax,
+        .defaultVal = proqunits::kQUiDefault,
+        .scale = Scale::Log,
+        .skewValue = proqunits::kQUiDefault,  // exact log map; geometric centre 1.0
+        .note = "FabFilter Pro-Q units: the filter's internal (RBJ/Butterworth) "
+                "Q = this value x sqrt(0.5) for every type, so Q 1 is the "
+                "maximally-flat Butterworth shape. On Lowpass/Highpass types, Q "
+                "shapes ONLY the corner resonance of the LAST section in the "
+                "slope cascade — it does not change slope order or the earlier "
+                "sections.",
     });
 
     s.push_back(ParamDescriptor{
         .id = "band<N>Gain",
         .type = ParamType::Float,
-        .min = -24.0,
-        .max = 24.0,
+        .min = proqunits::kGainMinDb,
+        .max = proqunits::kGainMaxDb,
         .unit = "dB",
         .defaultVal = 0.0,
         .note = "used by Bell/Low Shelf/High Shelf/Tilt only — has no "

@@ -18,6 +18,7 @@ BUILD_DIR="$PROJECT_DIR/build"
 
 BAND_RESPONSE_TEST="$BUILD_DIR/BandResponseTest"
 MATCHED_KERNEL_TEST="$BUILD_DIR/MatchedKernelTest"
+PROQ_UNITS_TEST="$BUILD_DIR/ProqUnitsTest"
 # Artefact dir varies with CMAKE_BUILD_TYPE (Debug/ subdir or flat) — try both.
 ANALYZER_ENGINE_TEST="$BUILD_DIR/AnalyzerEngineTest_artefacts/Debug/AnalyzerEngineTest"
 [ -x "$ANALYZER_ENGINE_TEST" ] || ANALYZER_ENGINE_TEST="$BUILD_DIR/AnalyzerEngineTest_artefacts/AnalyzerEngineTest"
@@ -55,6 +56,13 @@ fi
 if [ -x "$MATCHED_KERNEL_TEST" ]; then
   if ! "$MATCHED_KERNEL_TEST" >/dev/null 2>&1; then
     echo "pre-commit hook: MatchedKernelTest FAILED" >&2
+    fail=1
+  fi
+fi
+
+if [ -x "$PROQ_UNITS_TEST" ]; then
+  if ! "$PROQ_UNITS_TEST" >/dev/null 2>&1; then
+    echo "pre-commit hook: ProqUnitsTest FAILED" >&2
     fail=1
   fi
 fi

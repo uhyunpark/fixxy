@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "dsp/EqSchema.h"
+#include "dsp/ProQUnits.h"
 #include "plugins/eq/ui/EqEditor.h"
 
 namespace {
@@ -24,6 +25,49 @@ constexpr std::array<float, 16> kDefaultFreqs{
 juce::String bandID(int i, const char* suffix) {
     return "band" + juce::String(i + 1) + suffix;
 }
+
+// Band Q in FabFilter Pro-Q units (0.025..40, default 1.0). Exact LOG map with
+// the geometric centre sqrt(0.025*40) == 1.0 at normalised 0.5, so every octave
+// of Q is the same knob/automation distance. Continuous (no interval): a step
+// would re-quantize migrated legacy values and break the LP/HP null
+// (proqunits::migrateLegacyQ). The mapping itself lives in dsp/ProQUnits.h.
+juce::NormalisableRange<float> makeQUiRange() {
+    return juce::NormalisableRange<float>(
+        static_cast<float>(proqunits::kQUiMin), static_cast<float>(proqunits::kQUiMax),
+        [](float, float, float norm) {
+            return static_cast<float>(proqunits::qUiFromNormalised(static_cast<double>(norm)));
+        },
+        [](float, float, float value) {
+            return static_cast<float>(proqunits::qUiToNormalised(static_cast<double>(value)));
+        });
+}
+
+// Adapter: proqunits::migrateLegacyEqState() over the APVTS XML
+// (<PARAMETERS ...><PARAM id="band1Q" value="..."/>...). Message thread only.
+struct XmlEqState {
+    juce::XmlElement& root;
+
+    juce::XmlElement* findParam(const std::string& id) const {
+        const juce::String jid(id);
+        for (auto* c : root.getChildWithTagNameIterator("PARAM"))
+            if (c->getStringAttribute("id") == jid)
+                return c;
+        return nullptr;
+    }
+    bool hasVersion() const { return root.hasAttribute(proqunits::kStateVersionProperty); }
+    void setVersion(int v) { root.setAttribute(proqunits::kStateVersionProperty, v); }
+    bool get(const std::string& id, double& out) const {
+        const auto* c = findParam(id);
+        if (c == nullptr || !c->hasAttribute("value"))
+            return false;
+        out = c->getDoubleAttribute("value");
+        return true;
+    }
+    void set(const std::string& id, double value) {
+        if (auto* c = findParam(id))
+            c->setAttribute("value", value);
+    }
+};
 
 #if JUCE_DEBUG
 // Runtime drift guard: walks the ACTUAL, live apvts and checks it against
@@ -70,6 +114,18 @@ void verifyEqSchemaAgainstApvts(juce::AudioProcessorValueTreeState& apvts) {
     };
 
     checkOne(apvts.getParameter("gain"), eqschema::outputGainSchema(), 0.0);
+
+    // Q's normalisation must be the exact proqunits log map (schema: Scale::Log,
+    // geometric centre 1.0) — catches a layout edit that swaps in a JUCE skew.
+    if (auto* q = dynamic_cast<juce::AudioParameterFloat*>(apvts.getParameter(bandID(0, "Q")))) {
+        const auto& r = q->getNormalisableRange();
+        for (const float x : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f})
+            jassert(std::abs((double) r.convertFrom0to1(x) - proqunits::qUiFromNormalised(x)) <
+                    1e-4 * proqunits::qUiFromNormalised(x));
+        jassert(std::abs((double) r.convertFrom0to1(0.5f) - proqunits::kQUiDefault) < 1e-5);
+    } else {
+        jassertfalse;
+    }
 
     const auto band = eqschema::bandSchema();
     for (int i = 0; i < MultibandEq::kNumBands; ++i) {
@@ -135,22 +191,34 @@ juce::AudioProcessorValueTreeState::ParameterLayout MetaPluginProcessor::createP
         layout.add(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{bandID(i, "Type"), ver}, label + "Type", kTypeChoices, 0));
 
-        // 20 Hz–20 kHz, log skew so an octave is a constant knob distance.
-        juce::NormalisableRange<float> freqRange(20.0f, 20000.0f, 1.0f);
-        freqRange.setSkewForCentre(1000.0f);
+        // 10 Hz–30 kHz (Pro-Q range), log skew so an octave is ~a constant knob
+        // distance. Above 0.49*fs the kernel and the curve run at 0.49*fs
+        // (proqunits::clampF0 inside the shared coefficient recipes).
+        juce::NormalisableRange<float> freqRange(static_cast<float>(proqunits::kFreqMinHz),
+                                                 static_cast<float>(proqunits::kFreqMaxHz), 1.0f);
+        freqRange.setSkewForCentre(static_cast<float>(proqunits::kFreqSkewCentreHz));
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{bandID(i, "Freq"), ver}, label + "Freq",
             freqRange, kDefaultFreqs[static_cast<std::size_t>(i)],
             juce::AudioParameterFloatAttributes().withLabel("Hz")));
 
+        // Q in FabFilter Pro-Q units; the kernels get proqunits::qInternal()
+        // (Q_ui * sqrt(0.5)) at the audio boundary in readBandParams().
         layout.add(std::make_unique<juce::AudioParameterFloat>(
-            juce::ParameterID{bandID(i, "Q"), ver}, label + "Q",
-            juce::NormalisableRange<float>(0.1f, 18.0f, 0.01f, 0.5f), 0.7071f));
+            juce::ParameterID{bandID(i, "Q"), ver}, label + "Q", makeQUiRange(),
+            static_cast<float>(proqunits::kQUiDefault),
+            juce::AudioParameterFloatAttributes()
+                .withStringFromValueFunction([](float v, int) {
+                    return juce::String(proqunits::formatQ(static_cast<double>(v)));
+                })
+                .withValueFromStringFunction([](const juce::String& t) { return t.getFloatValue(); })));
 
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{bandID(i, "Gain"), ver}, label + "Gain",
-            juce::NormalisableRange<float>(-24.0f, 24.0f, 0.1f), 0.0f,
-            juce::AudioParameterFloatAttributes().withLabel("dB")));
+            juce::NormalisableRange<float>(static_cast<float>(proqunits::kGainMinDb),
+                                           static_cast<float>(proqunits::kGainMaxDb),
+                                           static_cast<float>(proqunits::kGainStepDb)),
+            0.0f, juce::AudioParameterFloatAttributes().withLabel("dB")));
 
         layout.add(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{bandID(i, "Slope"), ver}, label + "Slope",
@@ -197,7 +265,9 @@ SvfBandNode::BandParams MetaPluginProcessor::readBandParams(int i, int numSample
     const int typeIdx = static_cast<int>(bandType[idx]->load());
     p.type = static_cast<SvfBandNode::Type>(typeIdx);
     p.f0 = freqSmoother[idx].skip(numSamples);
-    p.q = qSmoother[idx].skip(numSamples);
+    // Smoothed in Pro-Q units, handed to the kernel as internal Q (single map:
+    // dsp/ProQUnits.h — the UI evaluators apply the identical conversion).
+    p.q = proqunits::qInternal(qSmoother[idx].skip(numSamples));
     p.gainDb = gainSmoother2[idx].skip(numSamples);
     const int slopeIdx = juce::jlimit(0, static_cast<int>(kSlopeValues.size()) - 1,
                                       static_cast<int>(bandSlope[idx]->load()));
@@ -245,7 +315,7 @@ void MetaPluginProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
         SvfBandNode::BandParams p;
         p.type = static_cast<SvfBandNode::Type>(static_cast<int>(bandType[idx]->load()));
         p.f0 = bandFreq[idx]->load();
-        p.q = bandQ[idx]->load();
+        p.q = proqunits::qInternal(static_cast<double>(bandQ[idx]->load()));
         p.gainDb = bandGain[idx]->load();
         const int slopeIdx = juce::jlimit(0, static_cast<int>(kSlopeValues.size()) - 1,
                                           static_cast<int>(bandSlope[idx]->load()));
@@ -336,7 +406,11 @@ juce::AudioProcessorEditor* MetaPluginProcessor::createEditor() {
 }
 
 void MetaPluginProcessor::getStateInformation(juce::MemoryBlock& destData) {
-    if (auto state = apvts.copyState(); auto xml = state.createXml())
+    auto state = apvts.copyState();
+    // Mark the state as Pro-Q units (band Q stored as Q_ui). A state WITHOUT
+    // this property is legacy (raw internal Q) and is migrated on load.
+    state.setProperty(proqunits::kStateVersionProperty, proqunits::kStateVersion, nullptr);
+    if (auto xml = state.createXml())
         copyXmlToBinary(*xml, destData);
 }
 
@@ -344,6 +418,11 @@ void MetaPluginProcessor::setStateInformation(const void* data, int sizeInBytes)
     auto xml = getXmlFromBinary(data, sizeInBytes);
     if (xml == nullptr || !xml->hasTagName(apvts.state.getType()))
         return;
+    // Legacy session (no eqStateVersion): convert each band's stored internal Q
+    // to Pro-Q units BEFORE the APVTS sees it (exact rule + rationale:
+    // proqunits::migrateLegacyQ). No-op for a version-2 state. Message thread.
+    XmlEqState adapter{*xml};
+    proqunits::migrateLegacyEqState(adapter, kNumBands);
     apvts.replaceState(juce::ValueTree::fromXml(*xml));
 }
 
