@@ -6,8 +6,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <limits>
+#include <optional>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -472,19 +476,36 @@ juce::var renderPlugin (PluginLoader& loader, const RenderOptions& options)
 
 class ProcessWatchdog final
 {
+    using Clock = std::chrono::steady_clock;
+
 public:
     explicit ProcessWatchdog (int timeoutSeconds)
-        : worker ([this, timeoutSeconds]
+        : deadline (Clock::now() + std::chrono::seconds (timeoutSeconds)),
+          worker ([this]
           {
               std::unique_lock lock (mutex);
-              if (condition.wait_for (lock, std::chrono::seconds (timeoutSeconds),
-                                      [this] { return finished; }))
-                  return;
-              std::cerr << "ReferencePluginHost: timed out after " << timeoutSeconds
-                        << " seconds (plug-in scan/load/process may be blocked)\n";
-              std::_Exit (124);
+              while (! finished)
+              {
+                  if (condition.wait_until (lock, deadline) == std::cv_status::timeout
+                      && ! finished && Clock::now() >= deadline)
+                  {
+                      std::cerr << "ReferencePluginHost: timed out (plug-in scan/load/process may be blocked)\n";
+                      std::_Exit (124);
+                  }
+              }
           })
     {
+    }
+
+    // Batch mode restarts the deadline for every job / stage, so a long job list
+    // is bounded per step rather than per process.
+    void pet (int timeoutSeconds)
+    {
+        {
+            std::lock_guard lock (mutex);
+            deadline = Clock::now() + std::chrono::seconds (timeoutSeconds);
+        }
+        condition.notify_one();
     }
 
     ~ProcessWatchdog()
@@ -501,8 +522,521 @@ private:
     std::mutex mutex;
     std::condition_variable condition;
     bool finished = false;
+    Clock::time_point deadline;
     std::thread worker;
 };
+
+// ===========================================================================
+// Black-box measurement mode (Pro-Q 4 kit; see docs/proq4-measurement-procedure.md)
+//   --dump-params PLUGIN OUT.json   parameter table with display text at sample points
+//   --batch JOBS.json [options]     one plug-in instance, many (settings -> WAV) jobs
+// ===========================================================================
+
+void pumpEvents (int milliseconds)
+{
+#if JUCE_MAC
+    CFRunLoopRunInMode (kCFRunLoopDefaultMode, milliseconds / 1000.0, false);
+#else
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (milliseconds);
+#endif
+}
+
+// First number in a displayed parameter string. "1.25 kHz" -> 1250 when unit is Hz.
+// Returns nullopt for non-numeric text ("Brickwall", "Off", "-inf dB").
+std::optional<double> parseDisplayedNumber (const juce::String& text, const juce::String& unit)
+{
+    const auto s = text.trim();
+    const auto length = s.length();
+    int i = 0;
+    while (i < length && ! (juce::CharacterFunctions::isDigit (s[i])
+                            || ((s[i] == '-' || s[i] == '+' || s[i] == '.') && i + 1 < length
+                                && (juce::CharacterFunctions::isDigit (s[i + 1]) || s[i + 1] == '.'))))
+        ++i;
+    if (i >= length)
+        return std::nullopt;
+    int j = i + 1;
+    while (j < length && (juce::CharacterFunctions::isDigit (s[j]) || s[j] == '.'))
+        ++j;
+    const auto token = s.substring (i, j);
+    if (! token.containsAnyOf ("0123456789"))
+        return std::nullopt;
+    // "-inf"-style text never reaches here (no digits). Reject "e" suffix surprises.
+    double value = token.getDoubleValue();
+    if (unit.equalsIgnoreCase ("Hz"))
+    {
+        const auto rest = s.substring (j).trimStart();
+        if (rest.isNotEmpty() && (rest[0] == 'k' || rest[0] == 'K'))
+            value *= 1000.0;
+    }
+    return value;
+}
+
+struct ValueSearch
+{
+    float normalized = 0.0f;
+    double achieved = std::numeric_limits<double>::quiet_NaN();
+    juce::String text;
+    bool found = false;
+};
+
+// Find the normalized value whose DISPLAYED number is closest to `target`.
+// Coarse scan of the whole range, then bisection inside the bracketing cells.
+// Works for any monotone numeric display; non-numeric end values (Brickwall) are skipped.
+ValueSearch searchReal (juce::AudioProcessorParameter& parameter, double target, const juce::String& unit)
+{
+    constexpr int cells = 1024;
+    std::vector<std::optional<double>> grid (static_cast<std::size_t> (cells) + 1);
+    ValueSearch best;
+    double bestDiff = std::numeric_limits<double>::infinity();
+
+    const auto consider = [&] (float x, double v)
+    {
+        const auto d = std::abs (v - target);
+        if (d < bestDiff)
+        {
+            bestDiff = d;
+            best.normalized = x;
+            best.achieved = v;
+            best.found = true;
+        }
+    };
+
+    for (int i = 0; i <= cells; ++i)
+    {
+        const auto x = static_cast<float> (i) / static_cast<float> (cells);
+        grid[static_cast<std::size_t> (i)] = parseDisplayedNumber (parameter.getText (x, 1024), unit);
+        if (grid[static_cast<std::size_t> (i)])
+            consider (x, *grid[static_cast<std::size_t> (i)]);
+    }
+
+    for (int i = 0; i < cells; ++i)
+    {
+        const auto& lo = grid[static_cast<std::size_t> (i)];
+        const auto& hi = grid[static_cast<std::size_t> (i) + 1];
+        if (! lo || ! hi || (*lo - target) * (*hi - target) > 0.0)
+            continue;
+        auto xl = static_cast<float> (i) / static_cast<float> (cells);
+        auto xh = static_cast<float> (i + 1) / static_cast<float> (cells);
+        const bool rising = *hi >= *lo;
+        for (int it = 0; it < 40; ++it)
+        {
+            const auto xm = 0.5f * (xl + xh);
+            const auto v = parseDisplayedNumber (parameter.getText (xm, 1024), unit);
+            if (! v)
+                break;
+            consider (xm, *v);
+            if ((*v < target) == rising)
+                xl = xm;
+            else
+                xh = xm;
+        }
+    }
+
+    best.text = parameter.getText (best.normalized, 1024);
+    return best;
+}
+
+ValueSearch searchText (juce::AudioProcessorParameter& parameter, const juce::StringArray& wanted,
+                        juce::StringArray& available)
+{
+    const auto steps = parameter.getNumSteps();
+    const int cells = (parameter.isDiscrete() && steps > 1 && steps <= 4096) ? steps - 1 : 1024;
+    ValueSearch contains;
+    for (int i = 0; i <= cells; ++i)
+    {
+        const auto x = static_cast<float> (i) / static_cast<float> (cells);
+        const auto text = parameter.getText (x, 1024);
+        if (available.size() < 64 && ! available.contains (text))
+            available.add (text);
+        const auto key = normalizedKey (text);
+        for (const auto& w : wanted)
+        {
+            const auto wk = normalizedKey (w);
+            if (key == wk)
+                return { x, std::numeric_limits<double>::quiet_NaN(), text, true };
+            if (! contains.found && wk.isNotEmpty() && key.contains (wk))
+                contains = { x, std::numeric_limits<double>::quiet_NaN(), text, true };
+        }
+    }
+    return contains;
+}
+
+juce::var dumpParameters (PluginLoader& loader, const juce::String& path, double sampleRate, int blockSize,
+                          ProcessWatchdog& watchdog)
+{
+    watchdog.pet (120);
+    const auto description = loader.scan (path);
+    auto instance = loader.instantiate (description, sampleRate, blockSize);
+    instance->setNonRealtime (true);
+    instance->setPlayHead (nullptr);
+    instance->setRateAndBufferSizeDetails (sampleRate, blockSize);
+    instance->prepareToPlay (sampleRate, blockSize);
+
+    auto result = makeObject();
+    set (result, "path", path);
+    set (result, "name", description.name);
+    set (result, "version", description.version);
+    set (result, "manufacturer", description.manufacturerName);
+    set (result, "input_channels", instance->getTotalNumInputChannels());
+    set (result, "output_channels", instance->getTotalNumOutputChannels());
+    set (result, "sample_rate", sampleRate);
+    set (result, "latency_samples", instance->getLatencySamples());
+
+    juce::Array<juce::var> parameters;
+    const auto& source = instance->getParameters();
+    for (int index = 0; index < source.size(); ++index)
+    {
+        auto entry = inspectParameter (*source[index], index);
+        juce::Array<juce::var> samples;
+        for (int k = 0; k <= 20; ++k)
+        {
+            const auto x = static_cast<float> (k) / 20.0f;
+            auto sample = makeObject();
+            set (sample, "normalized", static_cast<double> (x));
+            set (sample, "text", source[index]->getText (x, 1024));
+            samples.add (std::move (sample));
+        }
+        set (entry, "samples", std::move (samples));
+        parameters.add (std::move (entry));
+    }
+    set (result, "parameter_count", parameters.size());
+    set (result, "parameters", std::move (parameters));
+    instance->releaseResources();
+    return result;
+}
+
+struct BatchOptions
+{
+    juce::File jobsFile;
+    juce::String pluginOverride;
+    juce::File resultsFile;
+    int blockSize = defaultBlockSize;
+    bool overwrite = false;
+    juce::String only;
+    int jobTimeoutSeconds = 240;
+};
+
+juce::File resolveRelative (const juce::File& base, const juce::String& path)
+{
+    return juce::File::isAbsolutePath (path) ? juce::File (path) : base.getSiblingFile (path);
+}
+
+juce::var runBatch (PluginLoader& loader, const BatchOptions& options, ProcessWatchdog& watchdog)
+{
+    const auto spec = juce::JSON::parse (options.jobsFile);
+    if (! spec.isObject() || ! spec["jobs"].isArray())
+        throw HostError ("Jobs file must be a JSON object with a 'jobs' array: "
+                         + utf8 (options.jobsFile.getFullPathName()));
+
+    const auto pluginPath = options.pluginOverride.isNotEmpty() ? options.pluginOverride
+                                                                : spec["plugin"].toString();
+    if (pluginPath.isEmpty())
+        throw HostError ("No plug-in: pass --plugin PATH or set 'plugin' in the jobs file");
+
+    const auto blockSize = spec.hasProperty ("block_size") ? static_cast<int> (spec["block_size"])
+                                                           : options.blockSize;
+    const double warmupSeconds = spec.hasProperty ("warmup_seconds") ? static_cast<double> (spec["warmup_seconds"]) : 0.5;
+    const int pumpMs = spec.hasProperty ("pump_ms") ? static_cast<int> (spec["pump_ms"]) : 150;
+    if (blockSize <= 0)
+        throw HostError ("block_size must be positive");
+
+    juce::AudioFormatManager audioFormats;
+    audioFormats.registerBasicFormats();
+
+    watchdog.pet (120);
+    const auto description = loader.scan (pluginPath);
+    const auto* firstJob = spec["jobs"].getArray()->begin();
+    double firstRate = 48000.0;
+    if (firstJob != nullptr)
+    {
+        std::unique_ptr<juce::AudioFormatReader> probe (
+            audioFormats.createReaderFor (resolveRelative (options.jobsFile, (*firstJob)["input"].toString())));
+        if (probe != nullptr)
+            firstRate = probe->sampleRate;
+    }
+    auto instance = loader.instantiate (description, firstRate, blockSize);
+    instance->setNonRealtime (true);
+    instance->setPlayHead (nullptr);
+
+    const auto channels = juce::jmax (1, juce::jmax (instance->getTotalNumInputChannels(),
+                                                     instance->getTotalNumOutputChannels()));
+    if (instance->getTotalNumInputChannels() <= 0 || instance->getTotalNumOutputChannels() <= 0)
+        throw HostError ("Only audio effects with input and output channels are supported");
+
+    std::vector<float> defaults;
+    for (auto* parameter : instance->getParameters())
+        defaults.push_back (parameter->getDefaultValue());
+
+    auto report = makeObject();
+    set (report, "plugin", description.name);
+    set (report, "plugin_version", description.version);
+    set (report, "plugin_path", pluginPath);
+    set (report, "channels", channels);
+    set (report, "block_size", blockSize);
+    set (report, "warmup_seconds", warmupSeconds);
+    juce::Array<juce::var> jobResults;
+
+    const auto writeReport = [&]
+    {
+        auto copy = report.clone();
+        copy.getDynamicObject()->setProperty ("jobs", jobResults);
+        const auto text = juce::JSON::toString (copy, true);
+        if (! options.resultsFile.replaceWithText (text))
+            throw HostError ("Cannot write results: " + utf8 (options.resultsFile.getFullPathName()));
+    };
+
+    for (const auto& job : *spec["jobs"].getArray())
+    {
+        watchdog.pet (options.jobTimeoutSeconds);
+        const auto id = job["id"].toString();
+        if (options.only.isNotEmpty() && ! id.contains (options.only))
+            continue;
+
+        auto entry = makeObject();
+        set (entry, "id", id);
+        const auto started = std::chrono::steady_clock::now();
+        const auto outFile = resolveRelative (options.jobsFile, job["output"].toString());
+        set (entry, "output", outFile.getFullPathName());
+
+        if (outFile.existsAsFile() && ! options.overwrite)
+        {
+            set (entry, "status", "skipped_exists");
+            jobResults.add (entry);
+            writeReport();
+            continue;
+        }
+
+        try
+        {
+            const auto inFile = resolveRelative (options.jobsFile, job["input"].toString());
+            std::unique_ptr<juce::AudioFormatReader> reader (audioFormats.createReaderFor (inFile));
+            if (reader == nullptr)
+                throw HostError ("Cannot read input: " + utf8 (inFile.getFullPathName()));
+            const auto sampleRate = reader->sampleRate;
+            const auto inputFrames = reader->lengthInSamples;
+            set (entry, "sample_rate", sampleRate);
+            set (entry, "input_frames", static_cast<double> (inputFrames));
+
+            // 1. clean slate: all parameters back to their defaults.
+            instance->releaseResources();
+            {
+                int index = 0;
+                for (auto* parameter : instance->getParameters())
+                {
+                    if (std::abs (parameter->getValue() - defaults[static_cast<std::size_t> (index)]) > 1.0e-6f)
+                        parameter->setValueNotifyingHost (defaults[static_cast<std::size_t> (index)]);
+                    ++index;
+                }
+            }
+            pumpEvents (pumpMs);
+
+            // 2. apply the settings, in file order (shape before slope, etc.).
+            juce::Array<juce::var> applied;
+            juce::Array<juce::var> warnings;
+            for (const auto& setting : *job["settings"].getArray())
+            {
+                try
+                {
+                    const auto key = setting["param"].toString();
+                    auto* parameter = findParameter (*instance, key);
+                    auto row = makeObject();
+                    set (row, "param", key);
+                    set (row, "resolved_name", parameter->getName (1024));
+                    set (row, "id", parameterId (*parameter));
+                    if (setting.hasProperty ("logical"))
+                        set (row, "logical", setting["logical"]);
+
+                    ValueSearch chosen;
+                    if (setting.hasProperty ("normalized"))
+                    {
+                        chosen.normalized = static_cast<float> (static_cast<double> (setting["normalized"]));
+                        chosen.found = true;
+                    }
+                    else if (setting.hasProperty ("text"))
+                    {
+                        juce::StringArray wanted;
+                        if (const auto* arr = setting["text"].getArray())
+                            for (const auto& t : *arr)
+                                wanted.add (t.toString());
+                        else
+                            wanted.add (setting["text"].toString());
+                        juce::StringArray available;
+                        chosen = searchText (*parameter, wanted, available);
+                        if (! chosen.found && setting.hasProperty ("fallback_normalized"))
+                        {
+                            // On/off style parameters whose display text is not guessable.
+                            chosen.normalized = static_cast<float> (static_cast<double> (setting["fallback_normalized"]));
+                            chosen.found = true;
+                            warnings.add ("'" + key + "': no text matched, used fallback_normalized (offers: "
+                                          + available.joinIntoString (" | ") + ")");
+                        }
+                        if (! chosen.found)
+                            throw HostError ("Parameter '" + utf8 (key) + "' has no displayed value matching '"
+                                             + utf8 (wanted.joinIntoString ("' / '")) + "'; it offers: "
+                                             + utf8 (available.joinIntoString (" | ")));
+                        set (row, "requested_text", wanted.joinIntoString (" / "));
+                    }
+                    else if (setting.hasProperty ("real"))
+                    {
+                        const auto target = static_cast<double> (setting["real"]);
+                        const auto unit = setting["unit"].toString();
+                        chosen = searchReal (*parameter, target, unit);
+                        if (! chosen.found)
+                            throw HostError ("Parameter '" + utf8 (key) + "' shows no numeric text");
+                        set (row, "requested_real", target);
+                        set (row, "achieved_real", chosen.achieved);
+                        const auto tolerance = juce::jmax (0.02 * std::abs (target), 0.05);
+                        if (std::abs (chosen.achieved - target) > tolerance)
+                            warnings.add ("'" + key + "': requested " + juce::String (target) + ", closest displayed "
+                                          + chosen.text + " (value out of range or coarse display)");
+                    }
+                    else if (setting.hasProperty ("default"))
+                    {
+                        chosen.normalized = parameter->getDefaultValue();
+                        chosen.found = true;
+                    }
+                    else
+                        throw HostError ("Setting for '" + utf8 (key) + "' needs normalized, text, real or default");
+
+                    parameter->setValueNotifyingHost (chosen.normalized);
+                    set (row, "normalized", static_cast<double> (chosen.normalized));
+                    applied.add (std::move (row));
+                    pumpEvents (20);
+                }
+                catch (const HostError& error)
+                {
+                    // "optional": true marks housekeeping globals (Character, Auto Gain, ...) whose
+                    // display text we cannot guess; a miss is recorded, not fatal.
+                    if (! static_cast<bool> (setting["optional"]))
+                        throw;
+                    warnings.add ("optional setting '" + setting["param"].toString() + "' skipped: " + error.what());
+                }
+            }
+            pumpEvents (pumpMs);
+
+            // 3. prepare at the render rate (mode changes can alter latency), warm up the
+            //    parameter smoothers with silence, then read the settled latency.
+            instance->setRateAndBufferSizeDetails (sampleRate, blockSize);
+            instance->prepareToPlay (sampleRate, blockSize);
+            const int latencyAtPrepare = instance->getLatencySamples();
+            juce::AudioBuffer<float> buffer (channels, blockSize);
+            juce::MidiBuffer midi;
+            const auto warmupFrames = static_cast<juce::int64> (std::ceil (warmupSeconds * sampleRate));
+            for (juce::int64 done = 0; done < warmupFrames; done += blockSize)
+            {
+                buffer.clear();
+                instance->processBlock (buffer, midi);
+            }
+            pumpEvents (20);
+            const int latency = instance->getLatencySamples();
+            set (entry, "latency_at_prepare", latencyAtPrepare);
+            set (entry, "latency_samples", latency);
+
+            // 4. read-back of whatever the job wants displayed (e.g. default Q of a new band).
+            juce::Array<juce::var> readback;
+            if (const auto* names = job["readback"].getArray())
+                for (const auto& name : *names)
+                {
+                    auto* parameter = findParameter (*instance, name.toString());
+                    auto row = makeObject();
+                    set (row, "param", name.toString());
+                    set (row, "normalized", static_cast<double> (parameter->getValue()));
+                    set (row, "text", parameter->getCurrentValueAsText());
+                    readback.add (std::move (row));
+                }
+            for (auto& row : applied)
+            {
+                auto* parameter = findParameter (*instance, row["param"].toString());
+                set (row, "text", parameter->getCurrentValueAsText());
+            }
+
+            // 5. render: input, then zeros for tail + reported latency.
+            const auto tailSamples = static_cast<juce::int64> (
+                std::ceil (static_cast<double> (job["tail_seconds"]) * sampleRate));
+            const auto totalFrames = inputFrames + tailSamples + latency;
+            juce::AudioBuffer<float> input (static_cast<int> (reader->numChannels), static_cast<int> (inputFrames));
+            if (! reader->read (&input, 0, static_cast<int> (inputFrames), 0, true, true))
+                throw HostError ("Failed while reading input audio");
+
+            juce::AudioBuffer<float> rendered (channels, static_cast<int> (totalFrames));
+            rendered.clear();
+            for (juce::int64 pos = 0; pos < totalFrames; pos += blockSize)
+            {
+                const auto block = static_cast<int> (juce::jmin<juce::int64> (blockSize, totalFrames - pos));
+                buffer.setSize (channels, block, false, false, true);
+                buffer.clear();
+                if (pos < inputFrames)
+                {
+                    const auto readable = static_cast<int> (juce::jmin<juce::int64> (block, inputFrames - pos));
+                    for (int c = 0; c < channels; ++c)
+                        buffer.copyFrom (c, 0, input, c < input.getNumChannels() ? c : 0,
+                                         static_cast<int> (pos), readable);
+                }
+                midi.clear();
+                instance->processBlock (buffer, midi);
+                for (int c = 0; c < channels; ++c)
+                    rendered.copyFrom (c, static_cast<int> (pos), buffer, c, 0, block);
+                if ((pos / blockSize) % 64 == 0)
+                    watchdog.pet (options.jobTimeoutSeconds);
+            }
+            set (entry, "latency_after_render", instance->getLatencySamples());
+
+            bool finite = true;
+            for (int c = 0; c < channels && finite; ++c)
+                for (int n = 0; n < rendered.getNumSamples(); ++n)
+                    if (! std::isfinite (rendered.getSample (c, n)))
+                    {
+                        finite = false;
+                        break;
+                    }
+            if (! finite)
+                throw HostError ("Plug-in produced non-finite samples");
+
+            if (! outFile.getParentDirectory().createDirectory())
+                throw HostError ("Cannot create output directory");
+            juce::TemporaryFile temporary (outFile);
+            std::unique_ptr<juce::OutputStream> stream = temporary.getFile().createOutputStream();
+            if (stream == nullptr)
+                throw HostError ("Cannot open output audio: " + utf8 (outFile.getFullPathName()));
+            juce::WavAudioFormat wav;
+            const auto writerOptions = juce::AudioFormatWriterOptions()
+                .withSampleRate (sampleRate)
+                .withNumChannels (channels)
+                .withBitsPerSample (32)
+                .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint);
+            auto writer = wav.createWriterFor (stream, writerOptions);
+            if (writer == nullptr)
+                throw HostError ("Cannot create 32-bit float WAV writer");
+            if (! writer->writeFromAudioSampleBuffer (rendered, 0, rendered.getNumSamples()))
+                throw HostError ("Failed while writing output audio");
+            writer.reset();
+            if (! temporary.overwriteTargetFileWithTemporary())
+                throw HostError ("Could not replace output file");
+
+            set (entry, "output_frames", static_cast<double> (totalFrames));
+            set (entry, "status", "ok");
+            set (entry, "applied", std::move (applied));
+            set (entry, "warnings", std::move (warnings));
+            set (entry, "readback", std::move (readback));
+            instance->releaseResources();
+        }
+        catch (const std::exception& error)
+        {
+            set (entry, "status", "error");
+            set (entry, "error", juce::String (error.what()));
+            std::cerr << "ReferencePluginHost: job " << utf8 (id) << " failed: " << error.what() << '\n';
+            instance->releaseResources();
+        }
+        set (entry, "seconds", std::chrono::duration<double> (std::chrono::steady_clock::now() - started).count());
+        jobResults.add (entry);
+        writeReport();
+        std::cerr << "ReferencePluginHost: " << utf8 (id) << " -> " << utf8 (entry["status"].toString()) << '\n';
+    }
+
+    writeReport();
+    set (report, "jobs", jobResults);
+    return report;
+}
 
 void printUsage()
 {
@@ -510,6 +1044,9 @@ void printUsage()
         << "Usage:\n"
         << "  ReferencePluginHost --inspect PLUGIN_PATH [--block-size N]\n"
         << "  ReferencePluginHost --render PLUGIN_PATH INPUT.wav OUTPUT.wav [options]\n"
+        << "  ReferencePluginHost --dump-params PLUGIN_PATH OUT.json [--sample-rate N] [--block-size N]\n"
+        << "  ReferencePluginHost --batch JOBS.json [--plugin PATH] [--results FILE] [--only SUBSTR]\n"
+        << "                      [--overwrite] [--job-timeout SECONDS] [--block-size N]\n"
         << "\nRender options:\n"
         << "  --set ID_OR_NAME=NORMALIZED   Set a parameter in [0, 1] (repeatable)\n"
         << "  --tail-seconds N              Append zero input for effect decay\n"
@@ -522,7 +1059,7 @@ void printUsage()
         << "reported latency, and still writes exactly input + tail frames. Transport is null.\n";
 }
 
-int run (const juce::StringArray& arguments)
+int run (const juce::StringArray& arguments, ProcessWatchdog& watchdog)
 {
     if (arguments.isEmpty() || arguments[0] == "--help" || arguments[0] == "-h")
     {
@@ -584,7 +1121,70 @@ int run (const juce::StringArray& arguments)
         return 0;
     }
 
-    throw HostError ("First argument must be --inspect or --render");
+    if (arguments[0] == "--dump-params")
+    {
+        if (arguments.size() < 3)
+            throw HostError ("--dump-params requires PLUGIN_PATH OUT.json");
+        double sampleRate = 48000.0;
+        auto blockSize = defaultBlockSize;
+        for (int index = 3; index < arguments.size(); ++index)
+        {
+            if (arguments[index] == "--sample-rate" && index + 1 < arguments.size())
+                sampleRate = arguments[++index].getDoubleValue();
+            else if (arguments[index] == "--block-size" && index + 1 < arguments.size())
+                blockSize = arguments[++index].getIntValue();
+            else
+                throw HostError ("Unknown argument: " + utf8 (arguments[index]));
+        }
+        const auto dump = dumpParameters (loader, arguments[1], sampleRate, blockSize, watchdog);
+        const juce::File outFile (arguments[2]);
+        if (! outFile.getParentDirectory().createDirectory()
+            || ! outFile.replaceWithText (juce::JSON::toString (dump, true)))
+            throw HostError ("Cannot write " + utf8 (outFile.getFullPathName()));
+        std::cout << "wrote " << utf8 (outFile.getFullPathName()) << " (" << static_cast<int> (dump["parameter_count"])
+                  << " parameters, latency " << static_cast<int> (dump["latency_samples"]) << " samples)\n";
+        return 0;
+    }
+
+    if (arguments[0] == "--batch")
+    {
+        if (arguments.size() < 2)
+            throw HostError ("--batch requires JOBS.json");
+        BatchOptions options;
+        options.jobsFile = juce::File (arguments[1]);
+        options.resultsFile = options.jobsFile.withFileExtension ("results.json");
+        for (int index = 2; index < arguments.size(); ++index)
+        {
+            if (arguments[index] == "--plugin" && index + 1 < arguments.size())
+                options.pluginOverride = arguments[++index];
+            else if (arguments[index] == "--results" && index + 1 < arguments.size())
+                options.resultsFile = juce::File (arguments[++index]);
+            else if (arguments[index] == "--only" && index + 1 < arguments.size())
+                options.only = arguments[++index];
+            else if (arguments[index] == "--job-timeout" && index + 1 < arguments.size())
+                options.jobTimeoutSeconds = arguments[++index].getIntValue();
+            else if (arguments[index] == "--block-size" && index + 1 < arguments.size())
+                options.blockSize = arguments[++index].getIntValue();
+            else if (arguments[index] == "--overwrite")
+                options.overwrite = true;
+            else
+                throw HostError ("Unknown argument: " + utf8 (arguments[index]));
+        }
+        const auto report = runBatch (loader, options, watchdog);
+        int ok = 0, failed = 0, skipped = 0;
+        for (const auto& job : *report["jobs"].getArray())
+        {
+            const auto status = job["status"].toString();
+            if (status == "ok") ++ok;
+            else if (status == "error") ++failed;
+            else ++skipped;
+        }
+        std::cout << "batch done: " << ok << " ok, " << failed << " failed, " << skipped << " skipped; results "
+                  << utf8 (options.resultsFile.getFullPathName()) << '\n';
+        return failed == 0 ? 0 : 3;
+    }
+
+    throw HostError ("First argument must be --inspect, --render, --dump-params or --batch");
 }
 } // namespace
 
@@ -598,7 +1198,7 @@ int main (int argc, char* argv[])
 
     try
     {
-        return run (arguments);
+        return run (arguments, watchdog);
     }
     catch (const std::exception& error)
     {

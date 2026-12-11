@@ -1,0 +1,22 @@
+{
+  "_comment": "Stand-in map: points the SAME kit at fixxy EQ's own VST3 (B1 On, B1 Type, ...) so the host + planner + analyzer chain can be exercised end to end without Pro-Q. fixxy EQ has no Flat Tilt/Brickwall/modes/Gain-Q, so those jobs fail or are dropped by design.",
+  "band_templates": ["B{n} {key}"],
+  "band_keys": {
+    "used":  ["On"],
+    "freq":  ["Freq"],
+    "gain":  ["Gain"],
+    "q":     ["Q"],
+    "shape": ["Type"],
+    "slope": ["Slope"]
+  },
+  "global_keys": {},
+  "required": ["used", "freq", "gain", "q", "shape", "slope"],
+  "shape_values": {
+    "bell": ["Bell"], "low_shelf": ["Low Shelf"], "high_shelf": ["High Shelf"],
+    "low_cut": ["Highpass"], "high_cut": ["Lowpass"], "notch": ["Notch"],
+    "band_pass": ["Bandpass"], "tilt": ["Tilt"]
+  },
+  "mode_values": {}, "resolution_values": {},
+  "bool_values": { "on": ["On"], "off": ["Off"] },
+  "fixed_globals": {}
+}
